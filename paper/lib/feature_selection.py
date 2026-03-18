@@ -17,10 +17,14 @@ if str(paper_dir) not in sys.path:
 
 from samplers.base import RandomSampler
 from samplers.diversity_sampler.diversity_sampler import DiversitySampler
-from explainers.base import BaseExplainer
-from explainers.permutation import PermutationExplainer
-from explainers.time_series import TimeSeriesExplainer
-from explainers.sampler import SamplerExplainer
+from shapG import (
+    PermutationExplainer,
+    ShapGExplainer,
+    ExactExplainer,
+    BatchedModelCharacteristic,
+    CISExplainer,
+    GraphBuilder,
+)
 
 # Import tools if available
 try:
@@ -473,12 +477,7 @@ class FeatureSelectionPipeline:
                 is_global_metric=is_global_metric,
             )
         elif self.explainer_type == "shapley":
-            explainer = TimeSeriesExplainer(
-                model=ModelWrapper(model_predict),
-                metric=metric,
-                feature_names=feature_names,
-                is_global_metric=is_global_metric,
-            )
+            explainer = None  # computed inline in explain step below
         elif self.explainer_type == "sampler":
             # Build collaborator map if using graph construction
             if (
@@ -506,20 +505,18 @@ class FeatureSelectionPipeline:
                 correlation_method = "cosine"
                 similarity_method = "cosine"
 
-                graph = SamplerExplainer.construct_graph_by_rank_deletion(
+                graph = GraphBuilder.from_rank_deletion(
                     X_sampled_np,
                     y_sampled_np,
                     density_ratio=self.graph_density_ratio,
                     correlation_method=correlation_method,
                     similarity_method=similarity_method,
                     feature_ranges=feature_ranges_to_use,
-                    use_mixed_similarity=False,  # For binary, use MI; otherwise use mixed
-                    use_target_aware=False,  # Use target-aware similarity for binary classification
-                    enforce_cross_type_edges=False,  # For binary classification, enforce num-cat/bin edges
+                    use_mixed_similarity=False,
+                    use_target_aware=False,
+                    enforce_cross_type_edges=False,
                 )
-                self.collaborator_map = SamplerExplainer.graph_to_collaborator_map(
-                    graph
-                )
+                self.collaborator_map = GraphBuilder.to_collaborator_map(graph)
 
                 # Debug: Print collaborator map with feature names
                 logger.info(
@@ -675,32 +672,57 @@ class FeatureSelectionPipeline:
                 # Visualize the graph
                 self._visualize_graph(graph, graph_data["feature_types"], debug_dir)
 
-            explainer = SamplerExplainer(
+            _char_fn = BatchedModelCharacteristic(
                 model=ModelWrapper(model_predict),
-                metric=metric,
-                collaborator_map=self.collaborator_map,
-                feature_names=feature_names,
-                is_global_metric=is_global_metric,
-                max_collaborator_subset=self.max_collaborator_subset,
-                sampling_iterations=self.sampling_iterations,
+                X=X_sampled_np,
+                y=y_sampled_np,
+                metric_fn=metric,
+                chunk_size=max(1, 512 // len(X_sampled_np)),
             )
+            explainer = ShapGExplainer(
+                _char_fn,
+                n_samples=self.max_collaborator_subset or 15,
+                verbose=True,
+            ).fit(graph)
         else:
             raise ValueError(f"Unknown explainer type: {self.explainer_type}")
 
         # Calculate Shapley or CIS values
         if self.explainer_type == "sampler" and self.use_cis:
             logger.info("Calculating CIS values...")
-            importance_values = explainer.calculate_cis_values(
-                X_sampled_np, y_sampled_np, verbose=True
+            n_feat = X_sampled_np.shape[1]
+            _char_fn = BatchedModelCharacteristic(
+                model=ModelWrapper(model_predict),
+                X=X_sampled_np,
+                y=y_sampled_np,
+                metric_fn=metric,
             )
-        elif self.explainer_type in ["shapley", "sampler"]:
-            shapley_values = explainer.explain(
-                X_sampled_np, y_sampled_np, max_combinations=512, verbose=True
+            _cis_dict = CISExplainer(_char_fn).fit_explain(nx.complete_graph(n_feat))
+            importance_values = {
+                feature_names[i]: _cis_dict[i] for i in range(n_feat)
+            }
+        elif self.explainer_type == "shapley":
+            n_feat = X_sampled_np.shape[-1]
+            _char_fn = BatchedModelCharacteristic(
+                model=ModelWrapper(model_predict),
+                X=X_sampled_np,
+                y=y_sampled_np,
+                metric_fn=metric,
+                chunk_size=max(1, 512 // len(X_sampled_np)),
             )
-            importance_values = shapley_values
+            _shap_dict = ExactExplainer(_char_fn, verbose=True).fit_explain(
+                nx.path_graph(n_feat)
+            )
+            _vals = np.stack([_shap_dict[i] for i in range(n_feat)], axis=-1)
+            importance_values = {name: _vals[..., j] for j, name in enumerate(feature_names)}
+        elif self.explainer_type == "sampler":
+            shap_dict = explainer.explain()
+            n_feat = X_sampled_np.shape[1]
+            importance_values = {
+                feature_names[i]: shap_dict[i] for i in range(n_feat)
+            }
         else:
-            shapley_values = explainer.explain(X_sampled_np, y_sampled_np)
-            importance_values = shapley_values
+            importance_values = explainer.explain(X_sampled_np, y_sampled_np)
 
         # Average importance values across samples for each feature
         # For model_output metric, we use absolute values
@@ -708,36 +730,26 @@ class FeatureSelectionPipeline:
         # use_absolute = self.metric_fn == 'model_output' or self.metric_fn is None
         use_absolute = self.metric_fn == "model_output"
 
-        # Handle CIS values (already averaged)
-        if self.explainer_type == "sampler" and self.use_cis:
-            if isinstance(importance_values, pd.DataFrame):
-                # CIS values are already per-feature averages
-                feature_importance = importance_values.mean(axis=0).to_dict()
-            else:
-                feature_importance = {
-                    i: importance_values[:, i].mean()
-                    for i in range(importance_values.shape[1])
-                }
-        elif isinstance(importance_values, dict):
+        if isinstance(importance_values, dict):
             if use_absolute:
                 feature_importance = {
-                    feature: np.abs(values).mean()
+                    feature: float(np.abs(values).mean())
                     for feature, values in importance_values.items()
                 }
             else:
                 feature_importance = {
-                    feature: values.mean()
+                    feature: float(np.mean(values))
                     for feature, values in importance_values.items()
                 }
         else:
             if use_absolute:
                 feature_importance = {
-                    i: np.abs(importance_values[:, i]).mean()
+                    i: float(np.abs(importance_values[:, i]).mean())
                     for i in range(importance_values.shape[1])
                 }
             else:
                 feature_importance = {
-                    i: importance_values[:, i].mean()
+                    i: float(importance_values[:, i].mean())
                     for i in range(importance_values.shape[1])
                 }
 

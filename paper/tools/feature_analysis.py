@@ -714,52 +714,26 @@ def generate_feature_collaborators(
             print(
                 f"Generating collaborators using 'minimal_graph' method (version={graph_version})"
             )
-        if W_internal is None:
-            raise RuntimeError(
-                "Relationship matrix W_internal was not calculated."
-            )  # Should not happen
-
-        # Determine sort order for minimal graph based on metric type
-        # Lower score is better for distance (like KL), higher is better for correlation/MI
-        sort_descending = relationship_metric not in [
-            kl
-        ]  # Add other distance metrics if implemented
-        if verbose:
-            print(
-                f"Minimal graph sorting direction: {'Descending' if sort_descending else 'Ascending'}"
-            )
 
         try:
-            adjacency_matrix, _ = create_minimal_edge_graph(
-                W_internal,
-                version=graph_version,
-                reverse=sort_descending,
-                verbose=verbose,  # Pass verbose flag
+            from shapG import GraphBuilder
+
+            G = GraphBuilder.from_kendalltau_minimal_edge(
+                df, reverse=True, version=graph_version
             )
+            collaborator_map_indexed = GraphBuilder.to_collaborator_map(G)
             if verbose:
-                print("Minimal graph adjacency matrix created.")
+                print("Minimal graph created via shapG GraphBuilder.")
         except Exception as e:
             print(f"Error during minimal graph creation: {e}")
             raise
 
-        for i, feature_name in enumerate(feature_names):
-            # Find neighbors where adjacency matrix is 1
-            if feature_name in adjacency_matrix.columns:
-                neighbors = adjacency_matrix.columns[
-                    adjacency_matrix.loc[feature_name] == 1
-                ].tolist()
-                # Add self and ensure uniqueness
-                collaborators_for_feature = set([feature_name] + neighbors)
-                collaborator_map_internal[feature_name] = sorted(
-                    list(collaborators_for_feature)
-                )
-            else:
-                # Should not happen if adjacency matrix is correct
-                if verbose:
-                    print(
-                        f"Warning: Feature '{feature_name}' not found in adjacency matrix columns. Assigning self as collaborator."
-                    )
-                collaborator_map_internal[feature_name] = [feature_name]
+        # Ensure all feature indices are present (isolated nodes would be missing)
+        for idx in range(data.shape[1]):
+            if idx not in collaborator_map_indexed:
+                collaborator_map_indexed[idx] = [idx]
+
+        return collaborator_map_indexed
 
     elif method == "custom":
         # This case was handled at the beginning
